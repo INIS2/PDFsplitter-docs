@@ -9,7 +9,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Thread
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from uuid import uuid4
 
@@ -29,7 +29,10 @@ LEGACY_HEADERS = dict(zip(FIELDS, ("챕터", "챕터상세", "점검항목", "�
 START, END = "시작페이지", "종료페이지"
 PAGE_RANGE_LABEL = f"{START} - {END}"
 INDEX_FIELDS = (*FIELDS, START, END)
+OFFSET_HEADER = "페이지 보정"
+OFFSET_ERROR = "페이지 보정값을 정수로 입력해 주세요."
 LEGACY_SETTINGS_SHEET = "명칭 설정"
+TEMPLATE_SHEET = "인덱스 양식"
 EXAMPLE_HEADING = "작성 예시 (분할 대상 제외)"
 EXAMPLE_PREFIX = "예시)"
 
@@ -47,6 +50,13 @@ def cell_text(value):
 
 
 def load_page_index(path, *, validate=True):
+    rows, _ = read_page_index(path)
+    if validate:
+        resolve_page_ranges(rows)
+    return rows
+
+
+def read_page_index(path):
     with closing(load_workbook(path, read_only=True, data_only=True)) as workbook:
         sheet = next((s for s in workbook.worksheets if s.title != LEGACY_SETTINGS_SHEET), None)
         if sheet is None:
@@ -67,11 +77,19 @@ def load_page_index(path, *, validate=True):
         # 캐시가 없는 수식은 data_only에서 빈 셀로 읽힙니다.
         page_columns = {field: headers.index(field) for field in (START, END) if field in headers}
         rows = []
-        skip_examples = EXAMPLE_HEADING in headers
+        offset = 0
+        offset_column = len(INDEX_FIELDS)
+        has_offset = len(headers) > offset_column and headers[offset_column] == OFFSET_HEADER
+        skip_examples = sheet.title == TEMPLATE_SHEET or EXAMPLE_HEADING in headers
         data_columns = (*columns.values(), START, END)
         with closing(load_workbook(path, read_only=True)) as formulas:
             source_rows = formulas[sheet.title].iter_rows(min_row=2, max_col=len(headers))
-            for cells, source_cells in zip(values, source_rows):
+            for row_number, (cells, source_cells) in enumerate(zip(values, source_rows), start=2):
+                if row_number == 2 and has_offset:
+                    try:
+                        offset = int(cell_text(source_cells[offset_column].value) or "0")
+                    except ValueError:
+                        raise ValueError(f"G2: {OFFSET_ERROR}") from None
                 record = dict(zip(headers, cells))
                 for field, index in page_columns.items():
                     cell = source_cells[index]
@@ -89,22 +107,20 @@ def load_page_index(path, *, validate=True):
                 if legacy:
                     row = {field: "" if value == "-" else value for field, value in row.items()}
                 rows.append({**row, START: record.get(START), END: record.get(END)})
-    if validate:
-        resolve_page_ranges(rows)
-    return rows
+    return rows, offset
 
 
-def save_page_index(path, rows, *, include_examples=False):
+def save_page_index(path, rows, *, include_examples=False, offset=0):
     path = Path(path)
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "인덱스"
-    sheet.append(INDEX_FIELDS)
+    sheet.title = TEMPLATE_SHEET if include_examples else "인덱스"
+    sheet.append((*INDEX_FIELDS, OFFSET_HEADER))
     for row in rows:
         sheet.append([row[field] for field in INDEX_FIELDS])
         for cell in sheet[sheet.max_row][:len(FIELDS)]:
             cell.data_type = "s"
-    for index, width in enumerate((28, 38, 68, 16, 14, 14), 1):
+    for index, width in enumerate((28, 38, 68, 16, 14, 14, 14), 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     for cell in sheet[1]:
         cell.font = Font(name="Malgun Gothic", size=10, bold=True, color="233B50")
@@ -113,10 +129,6 @@ def save_page_index(path, rows, *, include_examples=False):
     sheet.auto_filter.ref = f"A1:F{max(2, len(rows) + 1)}"
     if include_examples:
         example_font = Font(name="Malgun Gothic", size=10, italic=True, color="666666")
-        note_column = len(INDEX_FIELDS) + 1
-        note = sheet.cell(row=1, column=note_column, value=EXAMPLE_HEADING)
-        note.font = example_font
-        sheet.column_dimensions[get_column_letter(note_column)].width = 30
         first_example = sheet.max_row + 1
         sheet.append((f"{EXAMPLE_PREFIX} 1장", "소개", "읽기 전에", "A-01", 1, 2))
         sheet.append((f"{EXAMPLE_PREFIX} 1장", "본문", "기본 개념", "A-02", 3, 5))
@@ -125,6 +137,7 @@ def save_page_index(path, rows, *, include_examples=False):
             for cell in row:
                 if cell.value is not None:
                     cell.font = example_font
+    sheet["G2"] = offset
     sheet.sheet_view.showGridLines = False
     workbook.calculation.calcMode = "autoNoTable"
     workbook.calculation.iterate = True
@@ -146,7 +159,7 @@ class PageRangeError(ValueError):
         self.positions = {position for _, positions in issues for position in positions}
 
 
-def resolve_page_ranges(rows, offset=0, total_pages=None):
+def resolve_page_ranges(rows):
     if not rows:
         raise PageRangeError([("표에 페이지 범위를 한 행 이상 입력해 주세요.", ())])
     issues = []
@@ -160,17 +173,12 @@ def resolve_page_ranges(rows, offset=0, total_pages=None):
         if type(start) is not int or start < 1:
             issues.append((f"표의 {number}번째 행에 시작페이지를 1 이상의 정수로 입력해 주세요.", (position,)))
             continue
-        first_page = start + offset
-        if first_page < 1 or (total_pages is not None and first_page > total_pages):
-            issues.append((f"표의 {number}번째 행의 시작페이지 {first_page}가 PDF 범위를 벗어납니다.", (position,)))
         if valid_next and next_start <= start:
             issues.append((f"표의 {number + 1}번째 행의 시작페이지는 {number}번째 행보다 커야 합니다.",
                            (position, position + 1)))
         if end is None or end == "":
             if valid_next and next_start > start:
                 end = next_start - 1
-            elif last_row and total_pages is not None:
-                end = total_pages - offset
             else:
                 end = None
         elif type(end) is not int or end < start:
@@ -180,13 +188,29 @@ def resolve_page_ranges(rows, offset=0, total_pages=None):
         elif valid_next and next_start > start and end >= next_start:
             issues.append((f"표의 {number}번째 행 종료페이지가 {number + 1}번째 행 시작페이지와 겹칩니다.",
                            (position, position + 1)))
-        last_page = None if end is None else end + offset
-        if total_pages is not None and last_page is not None and last_page > total_pages:
-            issues.append((f"표의 {number}번째 행의 종료페이지 {last_page}가 PDF 범위를 벗어납니다.", (position,)))
-        resolved.append({**row, START: first_page, END: last_page})
+        resolved.append({**row, END: end})
     if issues:
         raise PageRangeError(issues)
     return resolved
+
+
+def adjusted_page_span(start, end, offset, total_pages):
+    first = start + offset
+    last = total_pages if end is None else end + offset
+    clipped_first, clipped_last = max(1, first), min(total_pages, last)
+    if clipped_first > clipped_last:
+        clipped = None
+    else:
+        clipped = (clipped_first, clipped_last)
+    return (first, last), clipped
+
+
+def page_span_warning(requested, clipped, *, open_end):
+    first, last = requested
+    label = f"{first}쪽부터 PDF 끝까지" if open_end else f"{first}~{last}쪽"
+    if clipped is None:
+        return f"{label}에 저장할 페이지가 없어 건너뜁니다."
+    return f"{label}이 PDF 범위를 벗어나 {clipped[0]}~{clipped[1]}쪽만 저장합니다."
 
 
 def build_split_ranges(rows, level):
@@ -213,7 +237,9 @@ def build_split_ranges(rows, level):
 
 
 def output_filename(common, fields, start, end, include_page_range, *, has_gaps=False):
-    page_range = f"{start}p_to_{end}p"
+    end_label = "끝" if end is None else f"{end}p"
+    range_label = f"{start}~{'끝' if end is None else end}페이지"
+    page_range = f"{start}p_to_{end_label}"
     if has_gaps:
         page_range += "_부분"
     values = {**common, PAGES: page_range}
@@ -221,11 +247,11 @@ def output_filename(common, fields, start, end, include_page_range, *, has_gaps=
         fields = (*fields, PAGES)
     parts = [values[field] for field in fields if values.get(field)]
     if not parts:
-        raise ValueError(f"{start}~{end}페이지의 파일명이 비었습니다. 분류 또는 페이지 범위를 켜 주세요.")
+        raise ValueError(f"{range_label}의 파일명이 비었습니다. 분류 또는 페이지 범위를 켜 주세요.")
     stem = "_".join("_".join(parts).split())
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", stem).strip(" .")
     if not stem:
-        raise ValueError(f"{start}~{end}페이지에 사용할 파일명 항목을 확인해 주세요.")
+        raise ValueError(f"{range_label}에 사용할 파일명 항목을 확인해 주세요.")
     if re.fullmatch(r"(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\..*)?", stem, re.I):
         stem = "_" + stem
     return stem + ".pdf"
@@ -257,18 +283,37 @@ def publish_result_folder(staging_dir, output_dir):
                 raise
 
 
-def split_pdf(pdf_path, index, output_dir, level, fields, *, include_page_range=True, offset=0, report=None):
+def split_pdf(pdf_path, index, output_dir, level, fields, *, include_page_range=True, offset=None, report=None):
     output_dir = Path(output_dir)
     if report is not None:
         report("PDF를 읽고 분할 범위를 확인합니다.")
     reader = PdfReader(str(pdf_path))
     total_pages = len(reader.pages)
-    rows = load_page_index(index, validate=False) if isinstance(index, (str, os.PathLike)) else index
+    if isinstance(index, (str, os.PathLike)):
+        rows, saved_offset = read_page_index(index)
+    else:
+        rows, saved_offset = index, 0
+    if offset is None:
+        offset = saved_offset
     fields = tuple(OPTION if field == "옵션1" else field for field in fields)
-    rows = resolve_page_ranges(rows, offset, total_pages)
-    outputs = plan_output_files(rows, level, fields, include_page_range=include_page_range)
+    rows = resolve_page_ranges(rows)
+    planned = plan_output_files(rows, level, fields, include_page_range=include_page_range)
     if offset and report is not None:
         report(f"페이지 보정 {offset:+d} 적용.")
+
+    outputs = []
+    for filename, spans in planned:
+        saved_spans = []
+        for start, end in spans:
+            requested, clipped = adjusted_page_span(start, end, offset, total_pages)
+            if clipped != requested and report is not None:
+                report(f"{filename} · {page_span_warning(requested, clipped, open_end=end is None)}")
+            if clipped is not None:
+                saved_spans.append(clipped)
+        if saved_spans:
+            outputs.append((filename, saved_spans))
+    if not outputs:
+        return total_pages, []
 
     # 모든 PDF가 저장되면 임시 폴더를 결과 폴더로 옮깁니다.
     if report is not None:
@@ -483,6 +528,7 @@ class SplitWindow:
         tools.pack(fill=tk.X)
         ttk.Label(tools, text="클릭으로 포함 여부를 바꾸고, 좌우로 끌어 순서를 바꿉니다.").pack(side=tk.LEFT)
         self.filename_table = scroll_table(naming, (("filename", 360),))
+        self.filename_table.tag_configure("range_error", background="#ffe2e2", foreground="#811e24")
         self.fields_frame = ttk.Frame(self.filename_table.master)
         self.fields_frame.grid(row=0, column=0, sticky=tk.EW)
         self.field_buttons = {}
@@ -530,11 +576,17 @@ class SplitWindow:
 
     def save_index(self, *, template=False):
         self.finish_cell_edit()
+        offset = 0
         if not template:
             try:
                 resolve_page_ranges(self.rows)
             except ValueError as error:
                 self.write_log(f"인덱스를 내보낼 수 없습니다. {error}")
+                return
+            try:
+                offset = int(self.offset.get())
+            except ValueError:
+                self.write_log(f"인덱스를 내보낼 수 없습니다. {OFFSET_ERROR}")
                 return
         selected = filedialog.asksaveasfilename(
             parent=self.root, title="인덱스 양식 저장" if template else "인덱스 내보내기",
@@ -543,7 +595,7 @@ class SplitWindow:
         )
         if selected:
             try:
-                save_page_index(selected, [] if template else self.rows, include_examples=template)
+                save_page_index(selected, [] if template else self.rows, include_examples=template, offset=offset)
             except OSError as error:
                 self.write_log(f"엑셀 파일을 저장할 수 없습니다. {error}")
             else:
@@ -561,13 +613,15 @@ class SplitWindow:
                 self.total_pages = total_pages
         if index_path:
             try:
-                rows = load_page_index(index_path, validate=False)
+                rows, offset = read_page_index(index_path)
             except Exception as error:
                 self.write_log(f"인덱스를 읽을 수 없습니다. {error}")
             else:
                 self.index_path.set(str(index_path))
                 self.rows = rows
                 self.show_index()
+                self.offset.set(str(offset))
+                return  # 보정값 변경 시 미리보기가 갱신됩니다.
         self.refresh_preview()
 
     def step_offset(self, change):
@@ -749,33 +803,63 @@ class SplitWindow:
         level = self.level.get()
         width = 360
         split_error = None
+        self.split_warning = None
         invalid_positions = set()
+        warning_positions = set()
         resolved = []
+        outputs = []
+        offset = None
         if self.rows:
             try:
                 offset = int(self.offset.get())
             except ValueError:
-                split_error = "페이지 보정값을 정수로 입력해 주세요."
-            else:
-                try:
-                    resolved = resolve_page_ranges(self.rows, offset, self.total_pages)
-                except PageRangeError as error:
-                    split_error = str(error)
-                    invalid_positions = error.positions
+                split_error = OFFSET_ERROR
+            try:
+                resolved = resolve_page_ranges(self.rows)
+            except PageRangeError as error:
+                split_error = split_error or str(error)
+                invalid_positions = error.positions
+        if resolved and offset is not None and self.total_pages is not None:
+            details = []
+            skipped = 0
+            for position, row in enumerate(resolved):
+                end = row[END]
+                requested, clipped = adjusted_page_span(row[START], end, offset, self.total_pages)
+                if clipped == requested:
+                    continue
+                warning_positions.add(position)
+                if clipped is None:
+                    skipped += 1
+                if len(details) < 5:
+                    detail = page_span_warning(requested, clipped, open_end=end is None)
+                    details.append(f"목차 {position + 1}번째 행의 보정 후 {detail}")
+            if warning_positions:
+                count = len(warning_positions)
+                summary = f"PDF 범위를 벗어난 목차 구간이 {count}개 있습니다."
+                if skipped == len(resolved):
+                    summary = "저장할 페이지가 없어 결과 PDF가 생성되지 않습니다."
+                if count > len(details):
+                    details.append(f"외 {count - len(details)}개 구간")
+                self.split_warning = "\n".join([summary, *details])
         for position in range(len(self.rows)):
-            tags = ("range_error",) if position in invalid_positions else ()
+            tags = ("range_error",) if position in invalid_positions or position in warning_positions else ()
             self.index_table.item(str(position), tags=tags)
-        if level and resolved and resolved[-1][END] is not None:
+        if level and resolved:
             try:
                 outputs = plan_output_files(resolved, level, fields, include_page_range=False)
             except ValueError as error:
-                split_error = str(error)
-                table.insert("", tk.END, values=(split_error,))
-                width = max(width, self.table_font.measure(split_error) + 20)
-            else:
-                for name, _ in outputs:
-                    table.insert("", tk.END, values=(name,))
-                    width = max(width, self.table_font.measure(name) + 20)
+                split_error = split_error or str(error)
+        if split_error:
+            table.insert("", tk.END, values=(split_error,), tags=("range_error",))
+            width = max(width, self.table_font.measure(split_error) + 20)
+        for name, spans in outputs:
+            outside_pdf = False
+            if warning_positions:
+                requested, clipped = adjusted_page_span(spans[0][0], spans[-1][1], offset, self.total_pages)
+                outside_pdf = clipped != requested
+            tags = ("range_error",) if outside_pdf else ()
+            table.insert("", tk.END, values=(name,), tags=tags)
+            width = max(width, self.table_font.measure(name) + 20)
         table.column("filename", width=width, minwidth=width)
         table.xview_moveto(0)
         table.yview_moveto(top)
@@ -787,6 +871,16 @@ class SplitWindow:
         self.finish_cell_edit()
         if self.start_button.instate(["disabled"]):
             return
+        if self.split_warning:
+            proceed = messagebox.askyesno(
+                parent=self.root, title="페이지 범위 확인", icon=messagebox.WARNING, default=messagebox.NO,
+                message=(f"{self.split_warning}\n\n"
+                         "* PDF 앞이나 뒤로 벗어난 부분은 잘라내고, PDF에 있는 페이지만 저장합니다.\n"
+                         "* PDF에 포함되는 페이지가 하나도 없는 구간은 건너뜁니다.\n\n"
+                         "계속 분할하시겠어요?"),
+            )
+            if not proceed:
+                return
         pdf_path = Path(self.pdf_path.get())
         level = self.level.get()
         output_dir = pdf_path.parent / f"{pdf_path.stem}_{level}"
@@ -809,7 +903,8 @@ class SplitWindow:
         except Exception as error:
             self.events.put(("error", f"{type(error).__name__}: {error}"))
         else:
-            self.events.put(("done", (saved[0][-1].parent, total_pages, len(saved))))
+            saved_dir = saved[0][-1].parent if saved else None
+            self.events.put(("done", (saved_dir, total_pages, len(saved))))
 
     def read_events(self):
         for _ in range(100):
@@ -827,11 +922,14 @@ class SplitWindow:
                 self.write_log(f"오류: {data}")
             else:
                 output_dir, total_pages, saved_count = data
-                self.write_log(f"완료: 원본 {total_pages}페이지에서 PDF {saved_count}개를 저장했습니다.\n{output_dir}")
-                try:
-                    open_result_folder(output_dir)
-                except OSError as error:
-                    self.write_log(f"결과 폴더 열기 실패: {error}")
+                if output_dir is None:
+                    self.write_log("완료: PDF 범위에 포함되는 페이지가 없어 저장한 파일이 없습니다.")
+                else:
+                    self.write_log(f"완료: 원본 {total_pages}페이지에서 PDF {saved_count}개를 저장했습니다.\n{output_dir}")
+                    try:
+                        open_result_folder(output_dir)
+                    except OSError as error:
+                        self.write_log(f"결과 폴더 열기 실패: {error}")
             return
         self.root.after(60, self.read_events)
 
