@@ -175,9 +175,9 @@ def resolve_page_ranges(rows):
         start, end = row[START], row[END]
         last_row = number == len(rows)
         next_start = None if last_row else rows[number][START]
-        valid_next = type(next_start) is int and next_start >= 1
-        if type(start) is not int or start < 1:
-            issues.append((f"표의 {number}번째 행에 시작페이지를 1 이상의 정수로 입력해 주세요.", (position,)))
+        valid_next = type(next_start) is int
+        if type(start) is not int:
+            issues.append((f"표의 {number}번째 행에 시작페이지를 정수로 입력해 주세요.", (position,)))
             continue
         if valid_next and next_start <= start:
             issues.append((f"표의 {number + 1}번째 행의 시작페이지는 {number}번째 행보다 커야 합니다.",
