@@ -1,9 +1,11 @@
+import argparse
 import os
 import re
 import subprocess
 import sys
 import tkinter as tk
 from contextlib import closing
+from functools import partial
 from itertools import count, groupby
 from pathlib import Path
 from queue import Empty, Queue
@@ -31,6 +33,10 @@ PAGE_RANGE_LABEL = f"{START} - {END}"
 INDEX_FIELDS = (*FIELDS, START, END)
 OFFSET_HEADER = "페이지 보정"
 OFFSET_ERROR = "페이지 보정값을 정수로 입력해 주세요."
+RANGE_WARNING_NOTES = (
+    "* PDF 앞이나 뒤로 벗어난 부분은 잘라내고, PDF에 있는 페이지만 저장합니다.\n"
+    "* PDF에 포함되는 페이지가 하나도 없는 구간은 건너뜁니다."
+)
 LEGACY_SETTINGS_SHEET = "명칭 설정"
 TEMPLATE_SHEET = "인덱스 양식"
 EXAMPLE_HEADING = "작성 예시 (분할 대상 제외)"
@@ -213,6 +219,11 @@ def page_span_warning(requested, clipped, *, open_end):
     return f"{label}이 PDF 범위를 벗어나 {clipped[0]}~{clipped[1]}쪽만 저장합니다."
 
 
+def is_name_placeholder(value):
+    text = cell_text(value)
+    return not text or re.fullmatch(r"[-‐‑‒–—―−－]+", text) is not None
+
+
 def build_split_ranges(rows, level):
     if level == PAGES:
         level = START
@@ -221,10 +232,13 @@ def build_split_ranges(rows, level):
     for _, group in groupby(rows, key=lambda row: tuple(row[key] for key in keys)):
         members = list(group)
         # 한 파일에 여러 값이 섞인 열은 파일명에서 생략합니다.
-        common = {
-            field: members[0][field] for field in FIELDS
-            if all(row[field] == members[0][field] for row in members)
-        }
+        common = {}
+        for field in FIELDS:
+            values = {row[field] for row in members}
+            if len(values) == 1:
+                common[field] = values.pop()
+            elif field in LEVELS and all(is_name_placeholder(value) for value in values):
+                common[field] = ""
         spans = []
         for row in members:
             start, end = row[START], row[END]
@@ -236,13 +250,34 @@ def build_split_ranges(rows, level):
     return ranges
 
 
+def filename_values(common, fields):
+    values = {}
+    if not is_name_placeholder(common.get(OPTION)):
+        values[OPTION] = common[OPTION]
+    parent = None
+    parent_used = False
+    for field in LEVELS:
+        if field not in common:
+            # 묶인 행의 분류값이 서로 다르면 이 분류를 지나 상속할 수 없습니다.
+            parent = None
+        elif not is_name_placeholder(common[field]):
+            parent = common[field]
+            parent_used = field in fields
+            values[field] = parent
+        elif parent is not None and not parent_used and field in fields:
+            values[field] = parent
+            parent_used = True
+    return values
+
+
 def output_filename(common, fields, start, end, include_page_range, *, has_gaps=False):
     end_label = "끝" if end is None else f"{end}p"
     range_label = f"{start}~{'끝' if end is None else end}페이지"
     page_range = f"{start}p_to_{end_label}"
     if has_gaps:
         page_range += "_부분"
-    values = {**common, PAGES: page_range}
+    values = filename_values(common, fields)
+    values[PAGES] = page_range
     if include_page_range and PAGES not in fields:
         fields = (*fields, PAGES)
     parts = [values[field] for field in fields if values.get(field)]
@@ -283,37 +318,30 @@ def publish_result_folder(staging_dir, output_dir):
                 raise
 
 
-def split_pdf(pdf_path, index, output_dir, level, fields, *, include_page_range=True, offset=None, report=None):
-    output_dir = Path(output_dir)
-    if report is not None:
-        report("PDF를 읽고 분할 범위를 확인합니다.")
-    reader = PdfReader(str(pdf_path))
-    total_pages = len(reader.pages)
-    if isinstance(index, (str, os.PathLike)):
-        rows, saved_offset = read_page_index(index)
-    else:
-        rows, saved_offset = index, 0
-    if offset is None:
-        offset = saved_offset
+def prepare_split_outputs(rows, level, fields, *, include_page_range, offset, total_pages):
     fields = tuple(OPTION if field == "옵션1" else field for field in fields)
     rows = resolve_page_ranges(rows)
     planned = plan_output_files(rows, level, fields, include_page_range=include_page_range)
-    if offset and report is not None:
-        report(f"페이지 보정 {offset:+d} 적용.")
 
     outputs = []
+    warnings = []
     for filename, spans in planned:
         saved_spans = []
         for start, end in spans:
             requested, clipped = adjusted_page_span(start, end, offset, total_pages)
-            if clipped != requested and report is not None:
-                report(f"{filename} · {page_span_warning(requested, clipped, open_end=end is None)}")
+            if clipped != requested:
+                warning = page_span_warning(requested, clipped, open_end=end is None)
+                warnings.append(f"{filename} · {warning}")
             if clipped is not None:
                 saved_spans.append(clipped)
         if saved_spans:
             outputs.append((filename, saved_spans))
+    return outputs, warnings
+
+
+def write_split_outputs(reader, outputs, output_dir, *, report=None):
     if not outputs:
-        return total_pages, []
+        return []
 
     # 모든 PDF가 저장되면 임시 폴더를 결과 폴더로 옮깁니다.
     if report is not None:
@@ -332,7 +360,28 @@ def split_pdf(pdf_path, index, output_dir, level, fields, *, include_page_range=
                 writer.write(file)
         output_dir = publish_result_folder(staging_dir, output_dir)
 
-    return total_pages, [(filename, spans[0][0], spans[-1][1], output_dir / filename) for filename, spans in outputs]
+    return [(filename, spans[0][0], spans[-1][1], output_dir / filename) for filename, spans in outputs]
+
+
+def split_pdf(pdf_path, index, output_dir, level, fields, *, include_page_range=True, offset=None, report=None):
+    if report is not None:
+        report("PDF를 읽고 분할 범위를 확인합니다.")
+    reader = PdfReader(str(pdf_path))
+    total_pages = len(reader.pages)
+    if isinstance(index, (str, os.PathLike)):
+        rows, saved_offset = read_page_index(index)
+    else:
+        rows, saved_offset = index, 0
+    if offset is None:
+        offset = saved_offset
+    outputs, warnings = prepare_split_outputs(rows, level, fields, include_page_range=include_page_range,
+                                              offset=offset, total_pages=total_pages)
+    if report is not None:
+        if offset:
+            report(f"페이지 보정 {offset:+d} 적용.")
+        for warning in warnings:
+            report(warning)
+    return total_pages, write_split_outputs(reader, outputs, Path(output_dir), report=report)
 
 
 def open_result_folder(path):
@@ -874,10 +923,7 @@ class SplitWindow:
         if self.split_warning:
             proceed = messagebox.askyesno(
                 parent=self.root, title="페이지 범위 확인", icon=messagebox.WARNING, default=messagebox.NO,
-                message=(f"{self.split_warning}\n\n"
-                         "* PDF 앞이나 뒤로 벗어난 부분은 잘라내고, PDF에 있는 페이지만 저장합니다.\n"
-                         "* PDF에 포함되는 페이지가 하나도 없는 구간은 건너뜁니다.\n\n"
-                         "계속 분할하시겠어요?"),
+                message=f"{self.split_warning}\n\n{RANGE_WARNING_NOTES}\n\n계속 분할하시겠어요?",
             )
             if not proceed:
                 return
@@ -974,11 +1020,125 @@ class SplitWindow:
             self.root.destroy()
 
 
-def main():
+def read_cli_value(value, label, parse, *, default=None):
+    if value is not None:
+        return parse(value)
+    suffix = f" [{default}]" if default is not None else ""
+    while True:
+        entry = input(f"{label}{suffix}: ").strip()
+        if not entry and default is not None:
+            entry = str(default)
+        try:
+            return parse(entry)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+
+
+def cli_path(value, *, source=False):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1]
+    if not value:
+        raise ValueError("경로를 입력해 주세요.")
+    path = Path(value).expanduser().resolve()
+    if source and not path.is_file():
+        raise ValueError(f"파일을 찾을 수 없습니다. {path}")
+    if not source and (not path.name or not path.parent.is_dir()):
+        raise ValueError(f"기존 상위 폴더 아래에 결과 폴더를 지정해 주세요. {path}")
+    return path
+
+
+def cli_choice(value, choices):
+    if value in choices:
+        return value
+    options = {str(number): choice for number, choice in enumerate(choices, 1)}
+    if value in options:
+        return options[value]
+    raise ValueError(f"항목 이름 또는 번호를 입력해 주세요. {', '.join(choices)}")
+
+
+def cli_fields(value):
+    fields = tuple(cli_choice(item.strip(), FILENAME_FIELDS) for item in value.split(","))
+    if len(set(fields)) != len(fields):
+        raise ValueError("파일명 항목은 한 번씩만 입력해 주세요.")
+    return fields
+
+
+def run_cli(args):
+    source_path = partial(cli_path, source=True)
+    pdf_path = read_cli_value(args.pdf, "PDF 경로", source_path)
+    index_path = read_cli_value(args.index, "인덱스 엑셀 경로", source_path)
+    reader = PdfReader(str(pdf_path))
+    rows, saved_offset = read_page_index(index_path)
+
+    levels = (*FIELDS, PAGES)
+    menu = " / ".join(f"{number}. {choice}" for number, choice in enumerate(levels, 1))
+    level = read_cli_value(args.level, f"분할 기준 ({menu})",
+                           lambda value: cli_choice(value.strip(), levels), default=LEVELS[2])
+    fields = read_cli_value(args.fields, "파일명 항목 (쉼표로 구분하며 입력 순서대로 적용)",
+                            cli_fields, default=",".join(FILENAME_FIELDS))
+    output_dir = read_cli_value(args.output, "결과 폴더", cli_path,
+                                default=pdf_path.with_name(f"{pdf_path.stem}_{level}"))
+    offset = read_cli_value(args.offset, "페이지 보정", int, default=saved_offset)
+    print(f"페이지 보정 {offset:+d} 적용.")
+
+    outputs, warnings = prepare_split_outputs(rows, level, fields, include_page_range=False,
+                                              offset=offset, total_pages=len(reader.pages))
+    if warnings:
+        print("PDF 범위를 벗어난 구간이 있습니다.")
+        for warning in warnings:
+            print(warning)
+        print(RANGE_WARNING_NOTES)
+        if not outputs:
+            print("저장할 페이지가 없어 결과 PDF가 생성되지 않습니다.")
+    if args.dry_run:
+        print(f"저장 예정 PDF {len(outputs)}개")
+        for filename, _ in outputs:
+            print(filename)
+        return 0
+    if warnings and not args.yes:
+        answer = input("계속 분할하시겠어요? [y/N]: ").strip().casefold()
+        if answer not in {"y", "yes", "예"}:
+            print("분할을 취소했습니다.")
+            return 0
+
+    saved = write_split_outputs(reader, outputs, output_dir, report=print)
+    if saved:
+        print(f"완료: PDF {len(saved)}개를 저장했습니다.\n{saved[0][-1].parent}")
+    else:
+        print("완료: 저장한 파일이 없습니다.")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="PDF를 목차 엑셀의 페이지 범위로 분할합니다.", allow_abbrev=False)
+    parser.add_argument("-cli", action="store_true", help="터미널에서 빠진 값을 차례대로 입력합니다.")
+    parser.add_argument("--pdf", help="원본 PDF 경로")
+    parser.add_argument("--index", help="인덱스 엑셀 경로")
+    parser.add_argument("--level", help="분할 기준")
+    parser.add_argument("--fields", help="파일명 항목을 원하는 순서대로 쉼표로 구분")
+    parser.add_argument("--output", help="결과 폴더 경로")
+    parser.add_argument("--offset", type=int, help="페이지 보정 정수값")
+    parser.add_argument("--dry-run", action="store_true", help="저장 예정 파일명과 경고만 표시")
+    parser.add_argument("--yes", action="store_true", help="범위 초과 경고에서 확인 없이 진행")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        args = parser.parse_args(argv)
+        if not args.cli:
+            parser.error("명령줄 옵션을 사용하려면 -cli를 넣어 주세요.")
+        try:
+            return run_cli(args)
+        except (EOFError, KeyboardInterrupt):
+            print("\n입력을 종료했습니다.", file=sys.stderr)
+            return 1
+        except Exception as error:
+            print(f"오류: {error}", file=sys.stderr)
+            return 1
     root = tk.Tk()
     SplitWindow(root)
     root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
